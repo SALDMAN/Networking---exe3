@@ -1,0 +1,12 @@
+# Optional: only needed if you enable real GPT calls in server.call_gpt()
+python-dotenv>=1.0.1
+google-genai>=1.0.0
+
+# Dashboard v2 dependencies
+streamlit>=1.32.0
+scapy>=2.5.0
+pandas>=2.0.0
+plotly>=5.18.0
+
+# Optional: for running tests/test_smoke.py with `python -m pytest tests/`
+pytest>=8.0
