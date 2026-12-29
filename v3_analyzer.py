@@ -370,17 +370,22 @@ def run_automated_checks(
     for m in messages:
         if m["type"] == MSG_DATA:
             seq = m["seq"]
+            is_retx = any("Retransmission" in f for f in m["flags"])
             if seq > highest_acked:
                 in_flight.add(seq)
             current_in_flight = len(in_flight)
             if current_in_flight > max_observed_in_flight:
                 max_observed_in_flight = current_in_flight
 
-            allowed = _window_at_time(m["ts"], run_start, window_changes, default_wnd)
-            # +1 tolerance for minor PCAP vs log timestamp skew during ACK-triggered bursts
-            limit = int(allowed) + (1 if window_changes else 0)
-            if current_in_flight > max(1, limit) and window_violation is None:
-                window_violation = (m["frame"], current_in_flight, allowed)
+            # Only check window expansion on NEW transmissions; retransmitting an older
+            # missing packet after a timeout/loss shrink while earlier packets remain
+            # buffered out-of-order is valid TCP/RUDP recovery behavior.
+            if not is_retx:
+                allowed = _window_at_time(m["ts"], run_start, window_changes, default_wnd)
+                # +1 tolerance for minor PCAP vs log timestamp skew during ACK-triggered bursts
+                limit = int(allowed) + (1 if window_changes else 0)
+                if current_in_flight > max(1, limit) and window_violation is None:
+                    window_violation = (m["frame"], current_in_flight, allowed)
         elif m["type"] == MSG_ACK and m["ack"] >= 0:
             if m["ack"] > highest_acked:
                 highest_acked = m["ack"]

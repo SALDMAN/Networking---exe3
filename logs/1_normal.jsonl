@@ -1,0 +1,2 @@
+{"event_type":"RUN_START","ts":1798567339.1074271,"cc":"none","window_size":4,"rwnd":64,"initial_wnd":4.0,"max_msg_size":400,"timeout":1.0,"dynamic_message_size":false,"loss_prob":0.0,"delay_ms":0.0,"jitter_ms":0.0,"seed":42,"drop_seqs":[],"file_size":5087}
+{"event_type":"RUN_END","ts":1798567339.1690826,"cc":"none","file_size":5087,"total_segments":13,"total_time_s":0.0601,"throughput_bps":84623.96,"retransmissions":0,"timeouts":0,"dropped_packets":0,"dup_acks_received":0}

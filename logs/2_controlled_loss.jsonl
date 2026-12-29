@@ -1,0 +1,7 @@
+{"event_type":"RUN_START","ts":1798567348.5947406,"cc":"none","window_size":4,"rwnd":64,"initial_wnd":4.0,"max_msg_size":400,"timeout":0.4,"dynamic_message_size":false,"loss_prob":0.0,"delay_ms":15.0,"jitter_ms":2.0,"seed":10,"drop_seqs":[2,11],"file_size":5087}
+{"event_type":"DROPPED","ts":1798567348.5958564,"seq":2,"reason":"controlled_drop"}
+{"event_type":"RETRANSMIT","ts":1798567348.6730146,"seq":2,"trigger":"fast_retransmit"}
+{"event_type":"DROPPED","ts":1798567348.7669537,"seq":11,"reason":"controlled_drop"}
+{"event_type":"TIMEOUT","ts":1798567349.2090132,"seq":11}
+{"event_type":"RETRANSMIT","ts":1798567349.209522,"seq":11,"trigger":"timeout"}
+{"event_type":"RUN_END","ts":1798567349.2585142,"cc":"none","file_size":5087,"total_segments":13,"total_time_s":0.6618,"throughput_bps":7686.15,"retransmissions":2,"timeouts":1,"dropped_packets":2,"dup_acks_received":4}

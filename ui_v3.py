@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 import pandas as pd
@@ -10,6 +11,19 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import v3_analyzer as v3
+
+_APP_ROOT = Path(__file__).resolve().parent
+
+
+def _resolve_local_log(rel_path: Optional[str]) -> Optional[Path]:
+    if not rel_path:
+        return None
+    candidate = (_APP_ROOT / rel_path).resolve()
+    try:
+        candidate.relative_to(_APP_ROOT)
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
 
 
 def _status_badge(status: str) -> str:
@@ -157,8 +171,28 @@ def render_v3_tab(packets: Sequence[Any], capture_name: str = "") -> None:
         )
 
     log_events: List[Dict[str, Any]] = []
+    primary_log_name = ""
     if log_file is not None:
         log_events = v3.parse_log_bytes(log_file.getvalue())
+        primary_log_name = log_file.name
+    else:
+        preset_log = _resolve_local_log(st.query_params.get("log"))
+        if preset_log is not None:
+            log_events = v3.parse_log_bytes(preset_log.read_bytes())
+            primary_log_name = preset_log.name
+            st.caption(f"Loaded primary log: `{primary_log_name}`")
+
+    compare_events: List[Dict[str, Any]] = []
+    compare_log_name = ""
+    if compare_log_file is not None:
+        compare_events = v3.parse_log_bytes(compare_log_file.getvalue())
+        compare_log_name = compare_log_file.name
+    else:
+        preset_cmp = _resolve_local_log(st.query_params.get("compare"))
+        if preset_cmp is not None:
+            compare_events = v3.parse_log_bytes(preset_cmp.read_bytes())
+            compare_log_name = preset_cmp.name
+            st.caption(f"Loaded comparison log: `{compare_log_name}`")
 
     analysis = v3.extract_ex3_messages(packets, log_events=log_events)
     messages = analysis["messages"]
@@ -214,7 +248,7 @@ def render_v3_tab(packets: Sequence[Any], capture_name: str = "") -> None:
             continue
         table_rows.append(
             {
-                "Frame": row["frame"] if row["frame"] is not None else "LOG",
+                "Frame": str(row["frame"]) if row["frame"] is not None else "LOG",
                 "Rel Time (s)": row["rel_ts"],
                 "Source": row["src"],
                 "Destination": row["dst"],
@@ -222,7 +256,7 @@ def render_v3_tab(packets: Sequence[Any], capture_name: str = "") -> None:
                 "Seq": row["seq"],
                 "ACK": row["ack"],
                 "Payload Size (B)": row["payload_len"],
-                "Max Msg Size": row["max_msg_size"] if row["max_msg_size"] is not None else "",
+                "Max Msg Size": str(row["max_msg_size"]) if row["max_msg_size"] is not None else "",
                 "Flags": flags_str,
             }
         )
@@ -268,8 +302,7 @@ def render_v3_tab(packets: Sequence[Any], capture_name: str = "") -> None:
         _render_congestion_graphs(log_events)
 
     # 5. Side-by-side CUBIC vs Compound TCP Comparison (when second log uploaded)
-    if log_events and compare_log_file is not None:
-        compare_events = v3.parse_log_bytes(compare_log_file.getvalue())
+    if log_events and compare_events:
         st.subheader("4. CUBIC vs Compound TCP Comparison")
 
         def _summary_row(ev_list: Sequence[Dict[str, Any]], label: str) -> Dict[str, Any]:
@@ -286,16 +319,16 @@ def render_v3_tab(packets: Sequence[Any], capture_name: str = "") -> None:
 
         comp_df = pd.DataFrame(
             [
-                _summary_row(log_events, log_file.name if log_file else "Run 1"),
-                _summary_row(compare_events, compare_log_file.name),
+                _summary_row(log_events, primary_log_name or "Run 1"),
+                _summary_row(compare_events, compare_log_name or "Run 2"),
             ]
         )
         st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
         fig_cmp = go.Figure()
         for ev_list, label in [
-            (log_events, log_file.name if log_file else "Run 1"),
-            (compare_events, compare_log_file.name),
+            (log_events, primary_log_name or "Run 1"),
+            (compare_events, compare_log_name or "Run 2"),
         ]:
             wcs = [e for e in ev_list if e.get("event_type") == "WINDOW_CHANGE"]
             if not wcs:

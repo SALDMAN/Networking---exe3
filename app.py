@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
 
@@ -11,6 +12,20 @@ import flow_analyzer as fa
 import ui_v1
 import ui_v2
 import ui_v3
+
+_APP_ROOT = Path(__file__).resolve().parent
+
+
+def _resolve_local_file(rel_path: Optional[str]) -> Optional[Path]:
+    """Safely resolve a relative path inside the project directory."""
+    if not rel_path:
+        return None
+    candidate = (_APP_ROOT / rel_path).resolve()
+    try:
+        candidate.relative_to(_APP_ROOT)
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
 
 st.set_page_config(
     page_title="Wireshark Analyzer v3",
@@ -40,11 +55,18 @@ def main() -> None:
         type=["pcap", "pcapng"],
     )
 
-    if uploaded_file is None:
-        st.info("Please upload a PCAP or PCAPNG file to begin analysis.")
-        return
+    if uploaded_file is not None:
+        raw_bytes = uploaded_file.getvalue()
+        capture_name = uploaded_file.name
+    else:
+        preset_path = _resolve_local_file(st.query_params.get("pcap"))
+        if preset_path is None:
+            st.info("Please upload a PCAP or PCAPNG file to begin analysis.")
+            return
+        raw_bytes = preset_path.read_bytes()
+        capture_name = preset_path.name
+        st.caption(f"Loaded capture: `{capture_name}`")
 
-    raw_bytes = uploaded_file.getvalue()
     if not raw_bytes:
         st.warning("The uploaded file is empty.")
         return
@@ -73,11 +95,11 @@ def main() -> None:
         ui_v1.render_v1_tab(v1_summary)
 
     with tab_v2:
-        selected_flow = ui_v2.render_v2_tab(flows, capture_name=uploaded_file.name)
+        selected_flow = ui_v2.render_v2_tab(flows, capture_name=capture_name)
         st.session_state["selected_flow"] = selected_flow
 
     with tab_v3:
-        ui_v3.render_v3_tab(packets, capture_name=uploaded_file.name)
+        ui_v3.render_v3_tab(packets, capture_name=capture_name)
 
     with tab_ai:
         ai_assistant.render_ai_tab(v1_summary, flows, selected_flow)
