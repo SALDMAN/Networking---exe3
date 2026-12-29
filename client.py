@@ -1,194 +1,480 @@
-# client.py
-"""
-EX2 - JSON-over-TCP client (student skeleton)
+"""Reliable UDP Client implementing EX3-RUDP (Handshake, Sliding Window, Timeout, CUBIC & Compound TCP)."""
 
-Two ways to use it (both must work when you are done):
+from __future__ import annotations
 
-  one-shot (handy for scripts and for the examples in the assignment):
-      python client.py --host 127.0.0.1 --port 5555 --mode calc --expr "1+2*3"
-      python client.py --host 127.0.0.1 --port 5555 --mode gpt  --prompt "count to 10"
-
-  interactive (no --mode): a menu that lets you send many requests over ONE
-  connection without restarting the client:
-      python client.py --host 127.0.0.1 --port 5554
-
-The client does not know (or care) whether host:port is the real server or
-the proxy - that is the whole point of the proxy being protocol-compatible.
-
-What is GIVEN:
-    build_calc_request / build_gpt_request  - request dicts (match protocol.md!)
-    PRESET_EXPRESSIONS                      - ready-made expressions for the menu
-    print_response                          - pretty printer
-    main                                    - argument parsing and routing
-
-What YOU must complete (search for "TODO"):
-    TODO 1  recv_line()            framing - same contract as in server.py
-    TODO 2  Connection.request()   send one request, wait for its ONE response
-    TODO 3  Connection.close()     close the connection cleanly (look for the FIN in Wireshark)
-    TODO 4  interactive_loop()     menu: preset / typed expression / GPT prompt / quit
-"""
 import argparse
-import json
 import socket
-import sys
-from typing import Any, Dict, Optional, Tuple
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
 
-# A few expressions the user can pick from the menu. The last ones are only
-# useful once the server supports comparisons and and/or/not (server TODO 3).
-PRESET_EXPRESSIONS = [
-    "1+2*3",
-    "sin(max(2, 3*4, 5) / 7) * 3",
-    "sqrt(16) + 2**10 % 7",
-    "1 < 2 and 3 >= 4",
-    "not (pi > 3) or e < 3",
-    "1 < 2 < 3",
-]
-
-
-# ======================================================================
-# Request builders (GIVEN - keep them in sync with protocol.md)
-# ======================================================================
-def build_calc_request(expr: str, use_cache: bool = True) -> Dict[str, Any]:
-    return {"mode": "calc", "data": {"expr": expr}, "options": {"cache": use_cache}}
-
-
-def build_gpt_request(prompt: str, use_cache: bool = True) -> Dict[str, Any]:
-    return {"mode": "gpt", "data": {"prompt": prompt}, "options": {"cache": use_cache}}
+from congestion import BaseCongestionController, build_congestion_controller
+from net_emulation import EventLogger, SenderNetworkEmulator
+from protocol import (
+    MAX_RWND_PACKETS,
+    MSG_ACK,
+    MSG_DATA,
+    MSG_FIN,
+    MSG_FIN_ACK,
+    MSG_SYN,
+    MSG_SYN_ACK,
+    RunConfig,
+    decode_packet,
+    encode_packet,
+    make_packet,
+    parse_config_file,
+)
 
 
-def print_response(resp: Optional[Dict[str, Any]]) -> None:
-    if resp is None:
-        print("!! no response (connection closed by the other side)")
-        return
-    print(json.dumps(resp, ensure_ascii=False, indent=2))
+@dataclass
+class TransferStats:
+    """Summary statistics collected for a completed client transfer."""
+
+    algorithm: str
+    file_size_bytes: int
+    total_segments: int
+    total_time_s: float
+    throughput_bps: float
+    retransmissions: int
+    timeouts: int
+    dropped_packets: int
+    dup_acks_received: int
+    log_path: Optional[str]
 
 
-# ======================================================================
-# Framing (TODO 1)
-# ======================================================================
-def recv_line(sock: socket.socket, buf: bytes) -> Tuple[Optional[bytes], bytes]:
-    """
-    Same contract as server.recv_line():
-    return (one complete message without the trailing b"\\n", leftover bytes),
-    or (None, leftover) if the peer closed the connection first.
+class ReliableUDPClient:
+    """Application-layer reliable transport client over UDP."""
 
-    TODO 1: implement (you may share the code with the server/proxy in a
-    module of your own - just make sure everything you submit is in the ZIP).
-    """
-    raise NotImplementedError("TODO 1: implement framing in recv_line()")
+    def __init__(
+        self,
+        config: RunConfig,
+        log_path: Optional[str | Path] = None,
+        verbose: bool = True,
+    ) -> None:
+        self.config = config
+        self.log_path = Path(log_path) if log_path else None
+        self.verbose = verbose
+        self.logger = EventLogger(self.log_path)
+
+    def _log_console(self, msg: str) -> None:
+        if self.verbose:
+            print(f"[CLIENT] {msg}", flush=True)
+
+    def _handshake(
+        self,
+        sock: socket.socket,
+        dest: tuple[str, int],
+        total_bytes: int,
+        max_retries: int = 8,
+    ) -> tuple[int, int]:
+        """Perform 3-Way Handshake (SYN -> SYN_ACK -> ACK) with timeout/retry."""
+        syn_pkt = make_packet(
+            MSG_SYN,
+            seq=0,
+            ack=-1,
+            max_msg_size=self.config.maximum_msg_size,
+            dynamic_msg_size=self.config.dynamic_message_size,
+            total_bytes=total_bytes,
+        )
+        raw_syn = encode_packet(syn_pkt)
+
+        sock.settimeout(min(1.0, self.config.timeout))
+        for attempt in range(1, max_retries + 1):
+            sock.sendto(raw_syn, dest)
+            self._log_console(f"Sent SYN (attempt {attempt}/{max_retries})")
+            deadline = time.monotonic() + self.config.timeout
+            while time.monotonic() < deadline:
+                try:
+                    raw, _ = sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                pkt = decode_packet(raw)
+                if pkt is not None and pkt["type"] == MSG_SYN_ACK:
+                    negotiated_max = max(1, int(pkt.get("max_msg_size", self.config.maximum_msg_size)))
+                    server_rwnd = min(MAX_RWND_PACKETS, max(1, int(pkt.get("rwnd", self.config.rwnd))))
+                    ack_pkt = make_packet(MSG_ACK, seq=0, ack=-1)
+                    sock.sendto(encode_packet(ack_pkt), dest)
+                    self._log_console(
+                        f"Received SYN_ACK (max_msg_size={negotiated_max}, rwnd={server_rwnd}) -> Sent ACK"
+                    )
+                    return negotiated_max, server_rwnd
+
+            self.logger.log(
+                {
+                    "event_type": "HANDSHAKE_TIMEOUT",
+                    "ts": time.time(),
+                    "attempt": attempt,
+                }
+            )
+
+        raise TimeoutError(f"3-Way Handshake failed after {max_retries} attempts.")
+
+    def _teardown(
+        self,
+        sock: socket.socket,
+        dest: tuple[str, int],
+        total_segments: int,
+        total_bytes: int,
+        max_retries: int = 5,
+    ) -> None:
+        """Send FIN and wait for FIN_ACK with retries."""
+        fin_pkt = make_packet(
+            MSG_FIN,
+            seq=total_segments,
+            ack=-1,
+            total_bytes=total_bytes,
+        )
+        raw_fin = encode_packet(fin_pkt)
+        sock.settimeout(min(0.5, self.config.timeout))
+
+        for _ in range(max_retries):
+            sock.sendto(raw_fin, dest)
+            deadline = time.monotonic() + max(0.3, min(1.0, self.config.timeout))
+            while time.monotonic() < deadline:
+                try:
+                    raw, _ = sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                pkt = decode_packet(raw)
+                if pkt is not None and pkt["type"] == MSG_FIN_ACK:
+                    self._log_console("Received FIN_ACK -> Transfer complete.")
+                    return
+
+    def send_file(self) -> TransferStats:
+        """Execute full reliable transfer and return summary TransferStats."""
+        file_path = Path(self.config.message_path)
+        if not file_path.is_file():
+            raise FileNotFoundError(f"Input file not found: {file_path}")
+        file_bytes = file_path.read_bytes()
+        total_bytes = len(file_bytes)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dest = (self.config.host, int(self.config.port))
+
+        try:
+            current_max_msg_size, server_rwnd = self._handshake(sock, dest, total_bytes)
+            effective_rwnd = min(server_rwnd, self.config.rwnd, MAX_RWND_PACKETS)
+
+            controller: BaseCongestionController = build_congestion_controller(
+                cc_name=self.config.cc,
+                window_size=self.config.window_size,
+                rwnd=effective_rwnd,
+                log_fn=self.logger.log,
+            )
+
+            self.logger.log(
+                {
+                    "event_type": "RUN_START",
+                    "ts": time.time(),
+                    "cc": self.config.cc,
+                    "window_size": self.config.window_size,
+                    "rwnd": effective_rwnd,
+                    "initial_wnd": controller.raw_window(),
+                    "max_msg_size": current_max_msg_size,
+                    "timeout": self.config.timeout,
+                    "dynamic_message_size": self.config.dynamic_message_size,
+                    "loss_prob": self.config.loss_prob,
+                    "delay_ms": self.config.delay_ms,
+                    "jitter_ms": self.config.jitter_ms,
+                    "seed": self.config.seed,
+                    "drop_seqs": list(self.config.drop_seqs),
+                    "file_size": total_bytes,
+                }
+            )
+
+            emulator = SenderNetworkEmulator(
+                sock=sock,
+                dest=dest,
+                loss_prob=self.config.loss_prob,
+                delay_ms=self.config.delay_ms,
+                jitter_ms=self.config.jitter_ms,
+                seed=self.config.seed,
+                drop_seqs=self.config.drop_seqs,
+                logger=self.logger,
+            )
+
+            base = 0
+            next_seq = 0
+            file_offset = 0
+            segments: Dict[int, bytes] = {}
+            send_times: Dict[int, float] = {}
+            retransmitted_seqs: Set[int] = set()
+
+            timer_start: Optional[float] = None
+            dup_ack_count = 0
+            retransmissions = 0
+            timeouts = 0
+            dup_acks_total = 0
+
+            sock.settimeout(0.01)
+            transfer_start = time.monotonic()
+
+            try:
+                while file_offset < total_bytes or base < next_seq:
+                    # 1. Fill the sliding window up to controller.effective_window()
+                    while (
+                        file_offset < total_bytes
+                        and (next_seq - base) < controller.effective_window()
+                    ):
+                        chunk = file_bytes[file_offset : file_offset + current_max_msg_size]
+                        file_offset += len(chunk)
+                        segments[next_seq] = chunk
+
+                        pkt = make_packet(
+                            MSG_DATA,
+                            seq=next_seq,
+                            ack=-1,
+                            payload=chunk,
+                        )
+                        send_times[next_seq] = time.monotonic()
+                        emulator.send_data(next_seq, encode_packet(pkt))
+
+                        if base == next_seq:
+                            timer_start = time.monotonic()
+                        next_seq += 1
+
+                    # 2. Drain any incoming ACKs without blocking long
+                    while True:
+                        try:
+                            raw, _ = sock.recvfrom(65535)
+                        except socket.timeout:
+                            break
+                        pkt = decode_packet(raw)
+                        if pkt is None or pkt["type"] != MSG_ACK:
+                            continue
+
+                        if self.config.dynamic_message_size and "max_msg_size" in pkt:
+                            new_max = max(1, int(pkt["max_msg_size"]))
+                            if new_max != current_max_msg_size:
+                                current_max_msg_size = new_max
+                                self._log_console(
+                                    f"Updated current_max_msg_size -> {current_max_msg_size} bytes"
+                                )
+
+                        if "rwnd" in pkt:
+                            controller.update_rwnd(int(pkt["rwnd"]))
+
+                        ack_num = int(pkt["ack"])
+
+                        if ack_num >= base:
+                            # New cumulative ACK advancing the window
+                            rtt_s: Optional[float] = None
+                            if ack_num in send_times and ack_num not in retransmitted_seqs:
+                                rtt_s = max(0.0001, time.monotonic() - send_times[ack_num])
+
+                            base = ack_num + 1
+                            dup_ack_count = 0
+                            controller.on_ack(ack_num, rtt_s)
+
+                            if base < next_seq:
+                                # Shift timer to the new oldest unacknowledged packet
+                                timer_start = time.monotonic()
+                            else:
+                                timer_start = None
+
+                        elif ack_num == base - 1 and base < next_seq:
+                            # Duplicate ACK for oldest unacknowledged packet
+                            dup_ack_count += 1
+                            dup_acks_total += 1
+                            if dup_ack_count == 3 and base in segments:
+                                retransmissions += 1
+                                retransmitted_seqs.add(base)
+                                controller.on_loss(base)
+                                self.logger.log(
+                                    {
+                                        "event_type": "RETRANSMIT",
+                                        "ts": time.time(),
+                                        "seq": base,
+                                        "trigger": "fast_retransmit",
+                                    }
+                                )
+                                retx_pkt = make_packet(
+                                    MSG_DATA,
+                                    seq=base,
+                                    ack=-1,
+                                    payload=segments[base],
+                                )
+                                emulator.send_data(base, encode_packet(retx_pkt))
+                                timer_start = time.monotonic()
+                        else:
+                            # Old ACK (< base - 1): ignore
+                            pass
+
+                    # 3. Check single retransmission timer for oldest unacknowledged packet (base)
+                    if (
+                        timer_start is not None
+                        and base < next_seq
+                        and (time.monotonic() - timer_start) >= self.config.timeout
+                    ):
+                        timeouts += 1
+                        retransmissions += 1
+                        retransmitted_seqs.add(base)
+                        self.logger.log(
+                            {
+                                "event_type": "TIMEOUT",
+                                "ts": time.time(),
+                                "seq": base,
+                            }
+                        )
+                        controller.on_timeout(base)
+                        self.logger.log(
+                            {
+                                "event_type": "RETRANSMIT",
+                                "ts": time.time(),
+                                "seq": base,
+                                "trigger": "timeout",
+                            }
+                        )
+                        retx_pkt = make_packet(
+                            MSG_DATA,
+                            seq=base,
+                            ack=-1,
+                            payload=segments[base],
+                        )
+                        emulator.send_data(base, encode_packet(retx_pkt))
+                        timer_start = time.monotonic()
+                        dup_ack_count = 0
+            finally:
+                emulator.close(flush=False)
+
+            total_time_s = max(1e-6, time.monotonic() - transfer_start)
+            throughput_bps = total_bytes / total_time_s
+
+            self._teardown(sock, dest, total_segments=next_seq, total_bytes=total_bytes)
+
+            self.logger.log(
+                {
+                    "event_type": "RUN_END",
+                    "ts": time.time(),
+                    "cc": self.config.cc,
+                    "file_size": total_bytes,
+                    "total_segments": next_seq,
+                    "total_time_s": round(total_time_s, 4),
+                    "throughput_bps": round(throughput_bps, 2),
+                    "retransmissions": retransmissions,
+                    "timeouts": timeouts,
+                    "dropped_packets": emulator.dropped_count,
+                    "dup_acks_received": dup_acks_total,
+                }
+            )
+
+            stats = TransferStats(
+                algorithm=self.config.cc,
+                file_size_bytes=total_bytes,
+                total_segments=next_seq,
+                total_time_s=total_time_s,
+                throughput_bps=throughput_bps,
+                retransmissions=retransmissions,
+                timeouts=timeouts,
+                dropped_packets=emulator.dropped_count,
+                dup_acks_received=dup_acks_total,
+                log_path=str(self.log_path) if self.log_path else None,
+            )
+            self._log_console(
+                f"Done ({stats.algorithm}): {stats.file_size_bytes} B in {stats.total_segments} segs | "
+                f"time={stats.total_time_s:.3f}s | throughput={stats.throughput_bps:.1f} B/s | "
+                f"retx={stats.retransmissions} | timeouts={stats.timeouts} | dropped={stats.dropped_packets}"
+            )
+            return stats
+        finally:
+            sock.close()
 
 
-# ======================================================================
-# One open connection (TODO 2, TODO 3)
-# ======================================================================
-class Connection:
-    """
-    ONE TCP connection to the server or the proxy, plus the receive buffer
-    that framing needs between calls. Open it once, send many requests,
-    then close it - that is what "persistent connection" means.
-    """
-
-    def __init__(self, host: str, port: int, timeout: float = 10.0):
-        # A real GPT call can take several seconds - do not make the timeout too small.
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.buf = b""
-
-    def request(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """
-        Send `payload` as ONE framed message and return the ONE response dict.
-        Return None if the connection was closed before a response arrived.
-
-        TODO 2:
-            * serialise + frame the message (same framing as send_json in server.py)
-            * sendall() it
-            * recv_line() the answer, remember to keep self.buf updated
-            * json.loads() the answer (what if the server sent garbage?)
-            * socket.timeout -> decide what to tell the user
-        """
-        raise NotImplementedError("TODO 2: implement Connection.request()")
-
-    def close(self) -> None:
-        """
-        TODO 3: close cleanly. After this, the server's recv() must return b""
-        (it sees your FIN) so it can finish its loop. Look at socket.shutdown()
-        in addition to close(), and make sure closing twice does not crash.
-        """
-        raise NotImplementedError("TODO 3: implement Connection.close()")
-
-    # Allow `with Connection(...) as c:`
-    def __enter__(self) -> "Connection":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
+def prompt_interactive_config() -> RunConfig:
+    """Prompt the user interactively for transfer settings (supports user input requirement)."""
+    print("=== EX3 Reliable UDP Client (Interactive Mode) ===")
+    cfg = RunConfig()
+    cfg.message_path = input(f"Input file path [{cfg.message_path}]: ").strip() or cfg.message_path
+    cfg.host = input(f"Server host [{cfg.host}]: ").strip() or cfg.host
+    port_in = input(f"Server port [{cfg.port}]: ").strip()
+    if port_in:
+        cfg.port = int(port_in)
+    max_in = input(f"Maximum message size in bytes [{cfg.maximum_msg_size}]: ").strip()
+    if max_in:
+        cfg.maximum_msg_size = max(1, int(max_in))
+    wnd_in = input(f"Window size in packets [{cfg.window_size}]: ").strip()
+    if wnd_in:
+        cfg.window_size = max(1, int(wnd_in))
+    to_in = input(f"Timeout in seconds [{cfg.timeout}]: ").strip()
+    if to_in:
+        cfg.timeout = max(0.05, float(to_in))
+    dyn_in = input(f"Dynamic message size (True/False) [{cfg.dynamic_message_size}]: ").strip()
+    if dyn_in:
+        cfg.dynamic_message_size = dyn_in.lower() in {"true", "1", "yes", "y"}
+    cc_in = input(f"Congestion control (none/cubic/compound) [{cfg.cc}]: ").strip().lower()
+    if cc_in in {"none", "cubic", "compound"}:
+        cfg.cc = cc_in
+    loss_in = input(f"Packet loss probability 0.0-0.1 [{cfg.loss_prob}]: ").strip()
+    if loss_in:
+        cfg.loss_prob = max(0.0, min(1.0, float(loss_in)))
+    delay_in = input(f"Delay in ms [{cfg.delay_ms}]: ").strip()
+    if delay_in:
+        cfg.delay_ms = max(0.0, float(delay_in))
+    seed_in = input(f"Random seed [{cfg.seed}]: ").strip()
+    if seed_in:
+        cfg.seed = int(seed_in)
+    return cfg
 
 
-def request(host: str, port: int, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """One-shot helper: open, send one request, close. Used by --mode."""
-    with Connection(host, port) as conn:
-        return conn.request(payload)
-
-
-# ======================================================================
-# Interactive mode (TODO 4)
-# ======================================================================
-MENU = """
---- EX2 client -------------------------------------------
-  1) calc  - pick a preset expression
-  2) calc  - type an expression (arithmetic or logical)
-  3) gpt   - type a prompt
-  4) toggle cache option (currently: {cache})
-  q) quit
-----------------------------------------------------------
-> """
-
-
-def interactive_loop(conn: Connection) -> None:
-    """
-    TODO 4: implement the menu.
-        * read a choice, build the matching request with the builders above
-        * for 1) show PRESET_EXPRESSIONS numbered and let the user pick one
-        * send it over `conn` (the SAME connection every time) and print_response()
-        * loop until the user chooses q - then return so main() can close cleanly
-        * do not crash on empty input, a bad menu choice or Ctrl+C / Ctrl+D
-        * if request() returns None the other side closed the connection:
-          tell the user and stop (or reconnect - your choice, document it)
-    """
-    use_cache = True
-    raise NotImplementedError("TODO 4: implement interactive_loop()")
-
-
-# ======================================================================
-# Entry point (GIVEN)
-# ======================================================================
 def main() -> None:
-    ap = argparse.ArgumentParser(description="EX2 client (calc / gpt over JSON TCP)")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5555, help="server or proxy port")
-    ap.add_argument("--mode", choices=["calc", "gpt"], help="one-shot mode; omit for the interactive menu")
-    ap.add_argument("--expr", help="expression for --mode calc")
-    ap.add_argument("--prompt", help="prompt for --mode gpt")
-    ap.add_argument("--no-cache", action="store_true", help="send options.cache=false")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description="EX3 Reliable UDP Client")
+    parser.add_argument("--config", help="Path to input configuration file (e.g. config.txt)")
+    parser.add_argument("--interactive", action="store_true", help="Prompt interactively for parameters")
+    parser.add_argument("--host", help="Override server IP")
+    parser.add_argument("--port", type=int, help="Override server UDP port")
+    parser.add_argument("--message", help="Override input file path")
+    parser.add_argument("--max-msg-size", type=int, help="Override maximum_msg_size (bytes)")
+    parser.add_argument("--window-size", type=int, help="Override window_size (packets)")
+    parser.add_argument("--timeout", type=float, help="Override timeout (seconds)")
+    parser.add_argument("--dynamic-msg-size", action="store_true", help="Enable dynamic message size")
+    parser.add_argument("--cc", choices=["none", "cubic", "compound"], help="Congestion control algorithm")
+    parser.add_argument("--loss-prob", type=float, help="Sender-side DATA loss probability (0.0-0.1)")
+    parser.add_argument("--delay-ms", type=float, help="Sender-side propagation delay in ms")
+    parser.add_argument("--seed", type=int, help="Random seed for reproducible loss/delay")
+    parser.add_argument("--drop-seqs", help="Comma-separated seq numbers to drop once (controlled loss)")
+    parser.add_argument("--log", default=None, help="Path to save JSONL event log")
+    parser.add_argument("--quiet", action="store_true", help="Reduce console output")
+    args = parser.parse_args()
 
-    try:
-        if args.mode is None:
-            with Connection(args.host, args.port) as conn:
-                interactive_loop(conn)
-            return
+    if args.interactive:
+        cfg = prompt_interactive_config()
+    elif args.config:
+        cfg = parse_config_file(args.config)
+    elif args.message:
+        cfg = RunConfig(message_path=args.message)
+    else:
+        cfg = prompt_interactive_config()
 
-        if args.mode == "calc":
-            if not args.expr:
-                sys.exit("Missing --expr")
-            payload = build_calc_request(args.expr, not args.no_cache)
-        else:
-            if not args.prompt:
-                sys.exit("Missing --prompt")
-            payload = build_gpt_request(args.prompt, not args.no_cache)
+    # Apply explicit CLI overrides
+    if args.host:
+        cfg.host = args.host
+    if args.port is not None:
+        cfg.port = args.port
+    if args.message:
+        cfg.message_path = args.message
+    if args.max_msg_size is not None:
+        cfg.maximum_msg_size = max(1, args.max_msg_size)
+    if args.window_size is not None:
+        cfg.window_size = max(1, args.window_size)
+    if args.timeout is not None:
+        cfg.timeout = max(0.05, args.timeout)
+    if args.dynamic_msg_size:
+        cfg.dynamic_message_size = True
+    if args.cc:
+        cfg.cc = args.cc
+    if args.loss_prob is not None:
+        cfg.loss_prob = args.loss_prob
+    if args.delay_ms is not None:
+        cfg.delay_ms = args.delay_ms
+    if args.seed is not None:
+        cfg.seed = args.seed
+    if args.drop_seqs:
+        cfg.drop_seqs = [int(x.strip()) for x in args.drop_seqs.split(",") if x.strip()]
 
-        print_response(request(args.host, args.port, payload))
-    except ConnectionRefusedError:
-        sys.exit(f"Could not connect to {args.host}:{args.port} - is the server/proxy running?")
+    log_path = args.log or f"logs/run_{cfg.cc}_{int(time.time())}.jsonl"
+    client = ReliableUDPClient(cfg, log_path=log_path, verbose=not args.quiet)
+    client.send_file()
 
 
 if __name__ == "__main__":
