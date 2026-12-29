@@ -1,0 +1,55 @@
+Assignment 3 - Transport Layer Reliable UDP Transfer Test File.
+This file is intentionally sized to span many segments even with a 400-byte maximum_msg_size,
+so that sliding window progression, cumulative ACKs, retransmissions, CUBIC, and Compound TCP
+congestion control behavior can all be observed clearly in both logs and PCAP captures.
+
+Line 001: The quick brown fox jumps over the lazy dog while UDP packets travel over loopback.
+Line 002: Three-way handshake establishes SYN, SYN_ACK, and ACK before data transmission starts.
+Line 003: Cumulative ACKs report the highest contiguous sequence number received by the server.
+Line 004: Out-of-order segments are buffered until missing gaps arrive and fill the sequence.
+Line 005: CUBIC uses a cubic growth function W(t) = C*(t-K)^3 + Wmax after congestion events.
+Line 006: Compound TCP combines loss-based cwnd with delay-based dwnd using RTT and BaseRTT.
+Line 007: Sender-side loss emulation ensures dropped packets do not appear in the PCAP capture.
+Line 008: Dashboard v3 reconstructs the packet timeline and runs automated protocol checks.
+Line 009: Dynamic message size allows the server to adjust maximum_msg_size inside ACK frames.
+Line 010: Byte-for-byte reassembly verification guarantees exact equality with the source file.
+Line 011: The quick brown fox jumps over the lazy dog while UDP packets travel over loopback.
+Line 012: Three-way handshake establishes SYN, SYN_ACK, and ACK before data transmission starts.
+Line 013: Cumulative ACKs report the highest contiguous sequence number received by the server.
+Line 014: Out-of-order segments are buffered until missing gaps arrive and fill the sequence.
+Line 015: CUBIC uses a cubic growth function W(t) = C*(t-K)^3 + Wmax after congestion events.
+Line 016: Compound TCP combines loss-based cwnd with delay-based dwnd using RTT and BaseRTT.
+Line 017: Sender-side loss emulation ensures dropped packets do not appear in the PCAP capture.
+Line 018: Dashboard v3 reconstructs the packet timeline and runs automated protocol checks.
+Line 019: Dynamic message size allows the server to adjust maximum_msg_size inside ACK frames.
+Line 020: Byte-for-byte reassembly verification guarantees exact equality with the source file.
+Line 021: The quick brown fox jumps over the lazy dog while UDP packets travel over loopback.
+Line 022: Three-way handshake establishes SYN, SYN_ACK, and ACK before data transmission starts.
+Line 023: Cumulative ACKs report the highest contiguous sequence number received by the server.
+Line 024: Out-of-order segments are buffered until missing gaps arrive and fill the sequence.
+Line 025: CUBIC uses a cubic growth function W(t) = C*(t-K)^3 + Wmax after congestion events.
+Line 026: Compound TCP combines loss-based cwnd with delay-based dwnd using RTT and BaseRTT.
+Line 027: Sender-side loss emulation ensures dropped packets do not appear in the PCAP capture.
+Line 028: Dashboard v3 reconstructs the packet timeline and runs automated protocol checks.
+Line 029: Dynamic message size allows the server to adjust maximum_msg_size inside ACK frames.
+Line 030: Byte-for-byte reassembly verification guarantees exact equality with the source file.
+Line 031: The quick brown fox jumps over the lazy dog while UDP packets travel over loopback.
+Line 032: Three-way handshake establishes SYN, SYN_ACK, and ACK before data transmission starts.
+Line 033: Cumulative ACKs report the highest contiguous sequence number received by the server.
+Line 034: Out-of-order segments are buffered until missing gaps arrive and fill the sequence.
+Line 035: CUBIC uses a cubic growth function W(t) = C*(t-K)^3 + Wmax after congestion events.
+Line 036: Compound TCP combines loss-based cwnd with delay-based dwnd using RTT and BaseRTT.
+Line 037: Sender-side loss emulation ensures dropped packets do not appear in the PCAP capture.
+Line 038: Dashboard v3 reconstructs the packet timeline and runs automated protocol checks.
+Line 039: Dynamic message size allows the server to adjust maximum_msg_size inside ACK frames.
+Line 040: Byte-for-byte reassembly verification guarantees exact equality with the source file.
+Line 041: The quick brown fox jumps over the lazy dog while UDP packets travel over loopback.
+Line 042: Three-way handshake establishes SYN, SYN_ACK, and ACK before data transmission starts.
+Line 043: Cumulative ACKs report the highest contiguous sequence number received by the server.
+Line 044: Out-of-order segments are buffered until missing gaps arrive and fill the sequence.
+Line 045: CUBIC uses a cubic growth function W(t) = C*(t-K)^3 + Wmax after congestion events.
+Line 046: Compound TCP combines loss-based cwnd with delay-based dwnd using RTT and BaseRTT.
+Line 047: Sender-side loss emulation ensures dropped packets do not appear in the PCAP capture.
+Line 048: Dashboard v3 reconstructs the packet timeline and runs automated protocol checks.
+Line 049: Dynamic message size allows the server to adjust maximum_msg_size inside ACK frames.
+Line 050: End of Assignment 3 sample input payload.
